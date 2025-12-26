@@ -1,0 +1,231 @@
+-- CombatModule.lua
+local module = {}
+module.__index = module
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local AnimationHandler = require(ReplicatedStorage.Modules.AnimationHandler)
+local AttackEvent = ReplicatedStorage:WaitForChild("Events"):WaitForChild("Attack")
+
+module.ComboAnims = {
+	"rbxassetid://126079330892953",
+	"rbxassetid://101105564081767",
+	"rbxassetid://92020583642853",
+	"rbxassetid://140497697319220",
+	"rbxassetid://95011202443822",
+}
+
+function module.new(char, movementModule)
+	local self = setmetatable({}, module)
+	self.Char = char
+	self.Hum = char:WaitForChild("Humanoid")
+	self.ComboIndex = 1
+	self.Cooldown = false
+	self.MovementModule = movementModule
+
+	-- unique pause key for this CombatModule instance
+	self.PauseKey = "combat_" .. tostring(self)
+
+	-- track/connection cleanup
+	self.ActiveCombatTrack = nil
+	self.ActiveTrackConnection = nil
+
+	self.LastAttackTime = 0
+	self.ComboResetDelay = 1
+
+	return self
+end
+
+function module:playCombatAnim(animId)
+	if not AnimationHandler.LoadAnim then return nil end
+	local ok, track = pcall(function()
+		return AnimationHandler.LoadAnim(self.Char, "Combat", animId)
+	end)
+	if not ok or not track then return nil end
+	return track
+end
+
+function module:Attack()
+	if self.Cooldown then return end
+	if not self.ComboAnims or #self.ComboAnims == 0 then return end
+
+	local animId = self.ComboAnims[self.ComboIndex]
+	self.LastAttackTime = os.clock()
+
+	-- Request a short-lived pause token (best-effort)
+	if self.MovementModule and self.MovementModule.Pause then
+		local ok, token = pcall(function()
+			return self.MovementModule:Pause("combat", 2) -- 2s safety timeout
+		end)
+		if ok then
+			self._movementPauseToken = token
+		else
+			self._movementPauseToken = nil
+		end
+	end
+
+	-- Fire server (safe)
+	if AttackEvent then
+		pcall(function() AttackEvent:FireServer(self.ComboIndex) end)
+	end
+
+	-- Stop other combat anims only (do not stop movement slot)
+	if AnimationHandler.IsAnim and AnimationHandler.StopAnim then
+		pcall(function()
+			for _, aId in ipairs(self.ComboAnims) do
+				if AnimationHandler.IsAnim(self.Char, "Combat", aId) then
+					AnimationHandler.StopAnim(self.Char, "Combat", aId)
+				end
+			end
+		end)
+	end
+
+	-- Clean up any previous track connection
+	if self.ActiveTrackConnection then
+		self.ActiveTrackConnection:Disconnect()
+		self.ActiveTrackConnection = nil
+	end
+
+	-- Play the combat animation (safe)
+	local track = nil
+	local ok, res = pcall(function()
+		return self:playCombatAnim(animId)
+	end)
+	if ok then track = res end
+
+	-- Ensure track is playing (some AnimationHandlers return a track that still needs :Play())
+	if track and typeof(track.Play) == "function" then
+		pcall(function() track:Play() end)
+	end
+
+	-- If we failed to start a track, schedule a short safety resume immediately
+	if not track then
+		if self.MovementModule and self.MovementModule.Resume and self._movementPauseToken then
+			-- small delay to avoid race with other systems
+			task.delay(0.05, function()
+				pcall(function()
+					self.MovementModule:Resume(self._movementPauseToken)
+				end)
+				self._movementPauseToken = nil
+			end)
+		end
+	else
+		-- If we have a track, connect Stopped and also create a safety fallback
+		local conn
+		local safetyCancelled = false
+
+		conn = track.Stopped:Connect(function()
+			-- resume using saved token (best-effort)
+			if self.MovementModule and self.MovementModule.Resume and self._movementPauseToken then
+				pcall(function()
+					self.MovementModule:Resume(self._movementPauseToken)
+				end)
+				self._movementPauseToken = nil
+			end
+
+			-- mark cancelled so safety timer won't resume again
+			safetyCancelled = true
+
+			-- cleanup
+			if conn then
+				conn:Disconnect()
+				conn = nil
+				self.ActiveTrackConnection = nil
+			end
+		end)
+
+		self.ActiveTrackConnection = conn
+		self.ActiveCombatTrack = track
+
+		-- safety fallback: resume after track length + small buffer if Stopped never fires
+		local safeTime = 1.2 -- default fallback
+		-- try to use reported track length if available
+		pcall(function()
+			if track.Length and type(track.Length) == "number" and track.Length > 0 then
+				safeTime = track.Length + 0.15
+			end
+		end)
+
+		task.delay(safeTime, function()
+			if safetyCancelled then return end
+			-- if still paused because Stopped didn't fire, force resume
+			if self.MovementModule and self.MovementModule.Resume and self._movementPauseToken then
+				pcall(function()
+					self.MovementModule:Resume(self._movementPauseToken)
+				end)
+				self._movementPauseToken = nil
+			end
+		end)
+	end
+
+	-- Advance combo index & cooldown (unchanged)
+	self.ComboIndex = self.ComboIndex + 1
+	if self.ComboIndex > #self.ComboAnims then
+		self.ComboIndex = 1
+	end
+
+	self.Cooldown = true
+	task.delay(0.2, function() self.Cooldown = false end)
+
+	-- start/reset combo reset watcher
+	self:_startComboResetWatcher()
+end
+
+
+function module:_startComboResetWatcher()
+	local delayTime = self.ComboResetDelay or 1
+	local startTime = self.LastAttackTime
+	spawn(function()
+		while true do
+			wait(0.1)
+			if self.LastAttackTime ~= startTime then
+				startTime = self.LastAttackTime
+			end
+			if os.clock() - startTime >= delayTime then
+				self.ComboIndex = 1
+				return
+			end
+			if not self.Char then return end
+		end
+	end)
+end
+
+function module:ResetCombo(delayTime)
+	self.ComboResetDelay = delayTime or 1
+	self.LastAttackTime = os.clock()
+	self:_startComboResetWatcher()
+end
+
+function module:Destroy()
+	-- ensure we resume movement if we were pausing it
+	if self.MovementModule and self.MovementModule.Resume then
+		pcall(function() self.MovementModule:Resume(self.PauseKey) end)
+	end
+
+	-- disconnect active track connection
+	if self.ActiveTrackConnection then
+		self.ActiveTrackConnection:Disconnect()
+		self.ActiveTrackConnection = nil
+	end
+
+	-- stop active combat track (best-effort)
+	if self.ActiveCombatTrack and AnimationHandler.StopAnim then
+		pcall(function()
+			local animId = nil
+			-- try to pull animationId safely
+			if self.ActiveCombatTrack.Animation and self.ActiveCombatTrack.Animation.AnimationId then
+				animId = self.ActiveCombatTrack.Animation.AnimationId
+			end
+			if animId then
+				AnimationHandler.StopAnim(self.Char, "Combat", animId)
+			else
+				AnimationHandler.StopAnim(self.Char, "Combat")
+			end
+		end)
+		self.ActiveCombatTrack = nil
+	end
+
+	self.Char = nil
+	self.Hum = nil
+end
+
+return module
